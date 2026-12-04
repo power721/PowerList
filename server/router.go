@@ -4,6 +4,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/cmd/flags"
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/message"
+	multipartPkg "github.com/OpenListTeam/OpenList/v4/internal/multipart"
 	"github.com/OpenListTeam/OpenList/v4/internal/sign"
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
@@ -139,7 +140,9 @@ func Init(e *gin.Engine) {
 	mediaPublic.GET("/list", handles.PublicListMedia)
 	mediaPublic.GET("/item/:id", handles.PublicGetMedia)
 	mediaPublic.GET("/albums", handles.PublicListAlbums)
+	mediaPublic.GET("/artists", handles.PublicListArtists)
 	mediaPublic.GET("/album", handles.PublicGetAlbum)
+	mediaPublic.GET("/exif", handles.PublicGetMediaExif)
 	mediaPublic.GET("/folders", handles.PublicListFolders)
 	mediaPublic.GET("/scan_paths", handles.PublicListScanPaths)
 	mediaPublic.GET("/strm", handles.GetMediaStrm)
@@ -259,6 +262,7 @@ func admin(g *gin.RouterGroup) {
 	mediaAdmin.POST("/config/save", handles.SaveMediaConfig)
 	mediaAdmin.GET("/items", handles.ListMediaItemsAdmin)
 	mediaAdmin.POST("/items/update", handles.UpdateMediaItemAdmin)
+	mediaAdmin.POST("/items/cover", handles.UploadMediaItemCover)
 	mediaAdmin.POST("/items/delete", handles.DeleteMediaItemAdmin)
 	mediaAdmin.POST("/scan/start", handles.StartMediaScan)
 	mediaAdmin.GET("/scan/progress", handles.GetMediaScanProgress)
@@ -273,6 +277,10 @@ func admin(g *gin.RouterGroup) {
 	mediaAdmin.POST("/scan_paths/update", handles.UpdateMediaScanPath)
 	mediaAdmin.POST("/scan_paths/delete", handles.DeleteMediaScanPath)
 	mediaAdmin.POST("/scan_paths/clear", handles.ClearMediaScanPathDB)
+	// 专辑聚合管理（音乐）
+	mediaAdmin.GET("/albums", handles.ListMediaAlbumsAdmin)
+	mediaAdmin.GET("/album/items", handles.ListMediaAlbumItemsAdmin)
+	mediaAdmin.POST("/album/update", handles.UpdateMediaAlbumAdmin)
 	// 导入 / 导出
 	mediaAdmin.GET("/export", handles.ExportMediaDB)
 	mediaAdmin.POST("/import", handles.ImportMediaDB)
@@ -317,6 +325,13 @@ func _fs(g *gin.RouterGroup) {
 	uploadLimiter := middlewares.UploadRateLimiter(stream.ClientUploadLimit)
 	g.PUT("/put", middlewares.FsUp, uploadLimiter, handles.FsStream)
 	g.PUT("/form", middlewares.FsUp, uploadLimiter, handles.FsForm)
+	multipartPkg.DefaultManager.StartGC() // reclaim ring files orphaned by a previous run
+	multipart := g.Group("/multipart")
+	multipart.POST("/init", middlewares.FsUp, handles.MultipartInit)
+	multipart.PUT("/chunk", uploadLimiter, handles.MultipartChunk)
+	multipart.POST("/complete", handles.MultipartComplete)
+	multipart.GET("/status", handles.MultipartStatus)
+	multipart.POST("/abort", handles.MultipartAbort)
 	g.POST("/link", middlewares.AuthAdmin, handles.Link)
 	// g.POST("/add_aria2", handles.AddOfflineDownload)
 	// g.POST("/add_qbit", handles.AddQbittorrent)

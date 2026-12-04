@@ -166,6 +166,9 @@ func (d *GuangYaPan) List(ctx context.Context, dir model.Obj, args model.ListArg
 		if err := d.postAPI(ctx, "/userres/v1/file/get_file_list", body, &resp); err != nil {
 			return nil, err
 		}
+		if !strings.EqualFold(strings.TrimSpace(resp.Msg), "success") {
+			return nil, fmt.Errorf("list files failed: code=%d msg=%s", resp.Code, strings.TrimSpace(resp.Msg))
+		}
 		for _, item := range resp.Data.List {
 			res = append(res, &model.Object{
 				ID:       item.FileID,

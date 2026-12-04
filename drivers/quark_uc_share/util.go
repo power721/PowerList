@@ -427,6 +427,9 @@ func (d *QuarkUCShare) directRequest(cookieStr string, pathname string, method s
 	return d.requestAt(d.conf.api, cookieStr, pathname, method, callback, resp, onPuus)
 }
 
+// quarkPcApi 夸克分享操作的 PC 客户端端点。声明为 var 便于单测替换(写死时夸克用例无法指向桩服务)。
+var quarkPcApi = "https://drive-pc.quark.cn/1/clouddrive"
+
 // pcApi 返回夸克/UC 分享操作的 PC 客户端端点。夸克 sharepage/save、sharepage/token、
 // file/download 必须走 drive-pc.quark.cn:drive.quark.cn 的 token 接口宽松(能发 stoken),
 // 但 save/download 严格校验 stoken,会返回 "token [st invalid,code:50052]"。
@@ -435,7 +438,7 @@ func (d *QuarkUCShare) pcApi() string {
 	if d.config.Name == "UCShare" {
 		return d.conf.api
 	}
-	return "https://drive-pc.quark.cn/1/clouddrive"
+	return quarkPcApi
 }
 
 // requestSharePc 用 PC 端点 + binding(账号)Cookie(无 binding 用兜底 Cookie)发分享请求。
@@ -1481,19 +1484,17 @@ func (d *QuarkUCShare) masterDriver() *quark.QuarkOrUC {
 	return uc
 }
 
-// masterCookie 取当前驱动类型主账号(master)的 Cookie。
+// masterAccount 取当前驱动类型的主账号(master)驱动实例,无账号返回 nil。
 // 夸克 share /file/download 需账号上下文(参考脚本 quarkRequestShareDownload 用 drive.fetch 带账号),
-// 匿名请求会失败 → 回退转存。故夸克取链需带主账号 Cookie;UC 匿名即可。无账号返回 ""。
-func (d *QuarkUCShare) masterCookie() string {
-	if uc := d.masterDriver(); uc != nil {
-		return uc.Cookie
-	}
-	return ""
+// 匿名请求会失败 → 回退转存。故夸克取链需带主账号 Cookie;UC 匿名即可。
+// 声明为 var 便于测试替换(op 未初始化时 masterDriver 会查库)。
+var masterAccount = func(d *QuarkUCShare) *quark.QuarkOrUC {
+	return d.masterDriver()
 }
 
 // resolveShareDirectLink 免转存取链:不把文件 save 到任何个人账号,直接用分享凭据换直链。
-// UC 先走分享页富文本预览接口(resolveUCPreviewLink),失败再回退 /file/download;
-// 夸克走 /file/download(需主账号 Cookie 上下文)。失败时由 Link() 上层回退到 save+delete。
+// UC 与无主账号的夸克先走分享页富文本预览接口(resolvePreviewLink),失败再回退 /file/download;
+// 有主账号的夸克直接走 /file/download(带主账号 Cookie)。失败时由 Link() 上层回退到 save+delete。
 // 声明为 var 以便测试替换(同 resolveQuarkUCShareLink)。
 var resolveShareDirectLink = func(d *QuarkUCShare, file model.Obj) (*model.Link, error) {
 	// 文件 ID 形如 {fid}-{share_fid_token}-{pdir_fid}(见 fileToObj)。
@@ -1512,8 +1513,17 @@ var resolveShareDirectLink = func(d *QuarkUCShare, file model.Obj) (*model.Link,
 		}
 	}
 	isUC := d.getDriverName() == "UC"
-	if isUC {
-		link, perr := resolveUCPreviewLink(d, file, fileId, fidToken)
+	var master *quark.QuarkOrUC
+	if !isUC {
+		master = masterAccount(d)
+	}
+	// UC 与无主账号的夸克先走预览:两者的匿名 /file/download 都已被收紧为「游客仅允许取单张图片
+	// 直链」(HTTP 401 code 31001,UC 线上日志 2026-11-27 起如此,夸克 2026-12-04 实测同),
+	// 非图片文件只剩预览这一条免转存路径。有主账号的夸克不走预览:游客预览直链被 CDN 按连接
+	// 限速 ~100KB/s(2026-12-04 实测 88GB ISO:单/多连接都是每连接 0.5MiB/5s,与 UA/Referer 无关),
+	// 远慢于带账号 Cookie 的 /file/download,保持原顺序。
+	if isUC || master == nil {
+		link, perr := resolvePreviewLink(d, file, fileId, fidToken)
 		if perr == nil {
 			return link, nil
 		}
@@ -1526,26 +1536,24 @@ var resolveShareDirectLink = func(d *QuarkUCShare, file model.Obj) (*model.Link,
 						newToken = nt
 					}
 				}
-				if link, perr2 := resolveUCPreviewLink(d, file, fileId, newToken); perr2 == nil {
+				if link, perr2 := resolvePreviewLink(d, file, fileId, newToken); perr2 == nil {
 					return link, nil
 				}
 			}
 		}
-		log.Infof("[UC] 预览取链失败,回退 file/download: %v", perr)
+		log.Infof("[%v] 预览取链失败,回退 file/download: %v", d.getDriverName(), perr)
 	}
 	// 取链请求 Cookie:UC 走匿名(匿名 /file/download 仅对单张图片可用,视频会 401,
-	// 线上日志 2026-11-27 起即如此;故 UC 只把它当兜底,主路径见 resolveUCPreviewLink);夸克 share /file/download 需账号上下文,走主账号 Cookie。
+	// 线上日志 2026-11-27 起即如此;故 UC 只把它当兜底,主路径见 resolvePreviewLink);夸克 share /file/download 需账号上下文,走主账号 Cookie。
 	// 响应里轮换的 __puus 必须写回主账号并持久化(#1082):此路径不经过 quark_uc.request
 	// (那里会自动滚 __puus),不回写则账号 Cookie 停在登录时刻,约一天后被 CDN 判失效 →
-	// API 域仍成功、下载域 412;重扫码即恢复一天,循环复发。写回后下方 masterCookie()
+	// API 域仍成功、下载域 412;重扫码即恢复一天,循环复发。写回后下方 master.Cookie
 	// 重新读取的就是新值,播放头不再带过期 __puus。
 	reqCookie := ""
 	var onPuus func(string)
-	if !isUC {
-		if uc := d.masterDriver(); uc != nil {
-			reqCookie = uc.Cookie
-			onPuus = func(puus string) { saveQuarkPuus(uc, puus) }
-		}
+	if master != nil {
+		reqCookie = master.Cookie
+		onPuus = func(puus string) { saveQuarkPuus(master, puus) }
 	}
 	body := base.Json{
 		"fids":            []string{fileId},
@@ -1611,20 +1619,18 @@ var resolveShareDirectLink = func(d *QuarkUCShare, file model.Obj) (*model.Link,
 	// 夸克 + 有主账号: alist-tvbox 服务器代理会注入 link.Header,用账号 Cookie + 正常 Referer 最稳,
 	// 夜间夸克收紧 checkplay 也不被拦(对齐不夜 cloud-drive.js:4683-4696,以及自家 quark_uc.getDownloadLink
 	// 的 drivers/quark_uc/util.go:155-159)。不再依赖魔法 Referer 片段标记。
-	if !isUC {
-		if mk := d.masterCookie(); mk != "" {
-			log.Infof("[%v] 免转存直链(账号Cookie) %v %v", d.getDriverName(), file.GetName(), file.GetSize())
-			return &model.Link{
-				URL: downloadUrl,
-				Header: http.Header{
-					"User-Agent": []string{d.conf.ua},
-					"Referer":    []string{d.conf.referer},
-					"Cookie":     []string{mk},
-				},
-				Concurrency: 16,
-				PartSize:    512 * utils.KB,
-			}, nil
-		}
+	if master != nil && master.Cookie != "" {
+		log.Infof("[%v] 免转存直链(账号Cookie) %v %v", d.getDriverName(), file.GetName(), file.GetSize())
+		return &model.Link{
+			URL: downloadUrl,
+			Header: http.Header{
+				"User-Agent": []string{d.conf.ua},
+				"Referer":    []string{d.conf.referer},
+				"Cookie":     []string{master.Cookie},
+			},
+			Concurrency: 16,
+			PartSize:    512 * utils.KB,
+		}, nil
 	}
 	// UC / 夸克无主账号: 维持免转存直链 + 魔法 Referer。UC 匿名直链本就走魔法 Referer;
 	// 夸克无主账号时只能匿名,作兜底。后端代理用此 Header(魔法 Referer)绕过 checkplay。
@@ -1662,8 +1668,8 @@ func isShareTokenError(err error) bool {
 	return false
 }
 
-// ucPreviewResp 是 UC 分享页「富文本预览」接口的响应(data 即单个文件的预览信息)。
-type ucPreviewResp struct {
+// sharePreviewResp 是夸克/UC 分享页「富文本预览」接口的响应(data 即单个文件的预览信息)。
+type sharePreviewResp struct {
 	Resp
 	Data struct {
 		FileName    string `json:"file_name"`
@@ -1672,21 +1678,24 @@ type ucPreviewResp struct {
 	} `json:"data"`
 }
 
-// ucAnonHTTP 是 UC 预览取链与直链探活专用的裸 HTTP 客户端:没有 cookie jar。
+// shareAnonHTTP 是预览取链与直链探活专用的裸 HTTP 客户端:没有 cookie jar。
 // 公共 base.RestyClient(与 resty.New())默认带 cookie jar,会把此前任意账号请求收到的
 // __puus 等 Set-Cookie 自动粘到后续同域请求上——游客接口必须真正无 Cookie 才按游客放行,
 // 否则带着非会员账号的 Cookie 又会被 checkplay 换成占位视频。
-var ucAnonHTTP = resty.New().SetCookieJar(nil).SetTimeout(15 * time.Second)
+var shareAnonHTTP = resty.New().SetCookieJar(nil).SetTimeout(15 * time.Second)
 
-// resolveUCPreviewLink UC 免转存取链:走分享页富文本预览接口,仅凭分享凭据匿名换直链。
-// UC 已把匿名 /file/download 收紧为「游客仅允许取单张图片直链」(HTTP 401 code 31001
-// "require login [pc web guest only allows single image]",线上日志 2026-11-27 起即如此),
+// resolvePreviewLink 免转存取链:走分享页富文本预览接口,仅凭分享凭据匿名换直链(夸克/UC 通用)。
+// 匿名 /file/download 已被收紧为「游客仅允许取单张图片直链」(HTTP 401 code 31001
+// "require login [pc web guest only allows single image]",UC 线上日志 2026-11-27 起如此),
 // 原免转存路径必挂,回落转存又撞非会员占位视频;此接口仍对游客开放(对齐摸鱼 2026-11-29 版 p0)。
-// 拿到直链后先 Range 探活再返回(见 probeShareDirectLink)。声明为 var 以便测试替换。
-var resolveUCPreviewLink = func(d *QuarkUCShare, file model.Obj, fileId, fidToken string) (*model.Link, error) {
-	var resp ucPreviewResp
+// 夸克侧 2026-12-04 实测(分享 26e7b1607011 的 88GB ISO):drive/drive-pc、fr=h5/pc、Referer、
+// x-clouddrive-st 任意组合都放行(对齐 quark_dl.py 的 vt.quark.cn 形态),故沿用同一请求形态;
+// 直链(dl-c-zb-u.drive.quark.cn)不校验 UA/Referer/Cookie,但按连接限速 ~100KB/s,何时走见
+// resolveShareDirectLink。拿到直链后先 Range 探活再返回(见 probeShareDirectLink)。声明为 var 以便测试替换。
+var resolvePreviewLink = func(d *QuarkUCShare, file model.Obj, fileId, fidToken string) (*model.Link, error) {
+	var resp sharePreviewResp
 	var e Resp
-	res, err := ucAnonHTTP.R().
+	res, err := shareAnonHTTP.R().
 		SetHeaders(map[string]string{
 			"User-Agent": d.conf.ua,
 			"Referer":    d.conf.referer,
@@ -1706,7 +1715,7 @@ var resolveUCPreviewLink = func(d *QuarkUCShare, file model.Obj, fileId, fidToke
 	if err != nil {
 		return nil, err
 	}
-	log.Debugf("[UC] preview: %s", truncStr(string(res.Body()), 300))
+	log.Debugf("[%v] preview: %s", d.getDriverName(), truncStr(string(res.Body()), 300))
 	if res.IsError() || resp.Code != 0 {
 		msg := e.Message
 		if msg == "" {
@@ -1718,7 +1727,7 @@ var resolveUCPreviewLink = func(d *QuarkUCShare, file model.Obj, fileId, fidToke
 		return nil, errors.New(msg)
 	}
 	if resp.Data.DownloadUrl == "" {
-		return nil, errors.New("empty uc preview download url")
+		return nil, errors.New("empty preview download url")
 	}
 	link := shareDirectLink(d, file, resp.Data.DownloadUrl)
 	expectSize := file.GetSize()
@@ -1750,7 +1759,7 @@ var probeShareDirectLink = func(link *model.Link, expectSize int64) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	req := ucAnonHTTP.R().SetContext(ctx)
+	req := shareAnonHTTP.R().SetContext(ctx)
 	req.SetHeader("Range", "bytes=0-1")
 	for k, vs := range link.Header {
 		for _, v := range vs {
@@ -1764,7 +1773,7 @@ var probeShareDirectLink = func(link *model.Link, expectSize int64) error {
 	switch resp.StatusCode() {
 	case http.StatusOK, http.StatusPartialContent:
 	default:
-		return fmt.Errorf("uc preview link probe http %d", resp.StatusCode())
+		return fmt.Errorf("share preview link probe http %d", resp.StatusCode())
 	}
 	cr := resp.Header().Get("Content-Range") // 形如 "bytes 0-1/<total>"
 	i := strings.LastIndex(cr, "/")
@@ -1776,7 +1785,7 @@ var probeShareDirectLink = func(link *model.Link, expectSize int64) error {
 		return nil
 	}
 	if total != expectSize {
-		return fmt.Errorf("uc preview link size mismatch: got %d expect %d", total, expectSize)
+		return fmt.Errorf("share preview link size mismatch: got %d expect %d", total, expectSize)
 	}
 	return nil
 }
